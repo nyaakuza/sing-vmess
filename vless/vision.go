@@ -645,7 +645,7 @@ func (c *VisionConn) padding(buffer *buf.Buffer, command byte) *buf.Buffer {
 		common.Must1(newBuffer.Write(buffer.Bytes()))
 		buffer.Release()
 	}
-	newBuffer.Extend(paddingLen)
+	common.Must(newBuffer.WriteZeroN(paddingLen))
 	c.logger.Trace("XtlsPadding ", contentLen, " ", paddingLen, " ", command)
 	return newBuffer
 }
