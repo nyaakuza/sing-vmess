@@ -48,25 +48,29 @@ type VisionConn struct {
 	connAccess sync.Mutex
 	closed     bool
 
-	userUUID               [16]byte
+	userUUID [16]byte
+
+	// Both directions inspect the handshake. Never hold filterAccess across socket I/O.
+	filterAccess           sync.Mutex
 	isTLS                  bool
 	numberOfPacketToFilter int
 	isTLS12orAbove         bool
 	remainingServerHello   int32
 	cipher                 uint16
 	enableXTLS             bool
-	canSplice              bool
-	isPadding              bool
-	directWrite            atomic.Bool
-	writeUUID              bool
-	withinPaddingBuffers   bool
-	remainingContent       int
-	remainingPadding       int
-	currentCommand         byte
-	paddingHeader          [5]byte
-	paddingHeaderLen       int
-	directRead             bool
-	remainingBuffers       []*buf.Buffer
+
+	canSplice            bool
+	isPadding            bool
+	directWrite          atomic.Bool
+	writeUUID            bool
+	withinPaddingBuffers bool
+	remainingContent     int
+	remainingPadding     int
+	currentCommand       byte
+	paddingHeader        [5]byte
+	paddingHeaderLen     int
+	directRead           atomic.Bool
+	remainingBuffers     []*buf.Buffer
 }
 
 type EncryptionConn interface {
@@ -374,8 +378,8 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 		if n > 0 {
 			return
 		}
-		if c.directRead {
-			return c.directConn.Read(p)
+		if c.directRead.Load() {
+			return c.readConn().Read(p)
 		}
 		var bufferBytes []byte
 		var chunkBuffer *buf.Buffer
@@ -392,7 +396,7 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 			}
 			bufferBytes = chunkBuffer.Bytes()
 		}
-		if c.withinPaddingBuffers || c.numberOfPacketToFilter > 0 {
+		if c.withinPaddingBuffers || c.filtering() {
 			buffers := c.unPadding(bufferBytes)
 			if chunkBuffer != nil {
 				chunkBuffer.Reset()
@@ -404,7 +408,7 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 					c.remainingPadding = -1
 				} else if c.currentCommand == commandPaddingDirect {
 					c.withinPaddingBuffers = false
-					c.directRead = true
+					c.directRead.Store(true)
 
 					inputBuffer, err := io.ReadAll(c.input)
 					if err != nil {
@@ -430,15 +434,14 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 			} else {
 				c.withinPaddingBuffers = false
 			}
+			c.filterAccess.Lock()
 			if c.numberOfPacketToFilter > 0 {
 				c.filterTLS(buf.ToSliceMulti(buffers))
 			}
+			c.filterAccess.Unlock()
 			c.remainingBuffers = buffers
 			continue
 		} else {
-			if c.numberOfPacketToFilter > 0 {
-				c.filterTLS([][]byte{bufferBytes})
-			}
 			if chunkBuffer != nil {
 				c.remainingBuffers = append(c.remainingBuffers, buf.As(chunkBuffer.Bytes()))
 				chunkBuffer.Reset() // chunkBuffer should not be release and only reused after c.remainingBuffers be emptied, so must reset at here
@@ -449,20 +452,30 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 	}
 }
 
+func (c *VisionConn) filtering() bool {
+	c.filterAccess.Lock()
+	defer c.filterAccess.Unlock()
+	return c.numberOfPacketToFilter > 0
+}
+
 func (c *VisionConn) Write(p []byte) (n int, err error) {
 	c.writeAccess.Lock()
 	defer c.writeAccess.Unlock()
+	c.filterAccess.Lock()
 	if c.numberOfPacketToFilter > 0 {
 		c.filterTLS([][]byte{p})
 	}
+	isTLS, enableXTLS := c.isTLS, c.enableXTLS
+	endPadding := !c.isTLS12orAbove && c.numberOfPacketToFilter <= 1
+	c.filterAccess.Unlock()
 	if c.isPadding {
 		inputLen := len(p)
 		isComplete := isCompleteRecord(p)
 		buffers := reshapeBuffer(p)
 		switchToDirectAfterWrite := false
 		for i, buffer := range buffers {
-			if c.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) && isComplete {
-				if c.enableXTLS && c.canSplice {
+			if isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) && isComplete {
+				if enableXTLS && c.canSplice {
 					switchToDirectAfterWrite = true
 				}
 				c.isPadding = false
@@ -471,14 +484,14 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 					if switchToDirectAfterWrite {
 						command = commandPaddingDirect
 					}
-					buffers[i] = c.padding(buffer, command)
+					buffers[i] = c.padding(buffer, command, isTLS)
 				} else {
-					buffers[i] = c.padding(buffer, commandPaddingContinue)
+					buffers[i] = c.padding(buffer, commandPaddingContinue, isTLS)
 				}
 				continue
-			} else if !c.isTLS12orAbove && c.numberOfPacketToFilter <= 1 {
+			} else if endPadding {
 				c.isPadding = false
-				buffers[i] = c.padding(buffer, commandPaddingEnd)
+				buffers[i] = c.padding(buffer, commandPaddingEnd, isTLS)
 				break
 			}
 			var command byte = commandPaddingContinue
@@ -488,7 +501,7 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 					command = commandPaddingDirect
 				}
 			}
-			buffers[i] = c.padding(buffer, command)
+			buffers[i] = c.padding(buffer, command, isTLS)
 		}
 		err = c.writer.WriteVectorised(buffers)
 		if err == nil {
@@ -553,17 +566,18 @@ func (c *VisionConn) filterTLS(buffers [][]byte) {
 		}
 		if c.numberOfPacketToFilter == 0 {
 			c.logger.Trace("XtlsFilterTls stop filtering ", len(buffer))
+			return
 		}
 	}
 }
 
-func (c *VisionConn) padding(buffer *buf.Buffer, command byte) *buf.Buffer {
+func (c *VisionConn) padding(buffer *buf.Buffer, command byte, isTLS bool) *buf.Buffer {
 	contentLen := 0
 	paddingLen := 0
 	if buffer != nil {
 		contentLen = buffer.Len()
 	}
-	if contentLen < 900 && c.isTLS {
+	if contentLen < 900 && isTLS {
 		l, _ := rand.Int(rand.Reader, big.NewInt(500))
 		paddingLen = int(l.Int64()) + 900 - contentLen
 	} else {
@@ -680,7 +694,7 @@ func (c *VisionConn) Upstream() any {
 }
 
 func (c *VisionConn) ReaderReplaceable() bool {
-	return c.directRead
+	return c.directRead.Load()
 }
 
 func (c *VisionConn) WriterReplaceable() bool {
@@ -689,9 +703,15 @@ func (c *VisionConn) WriterReplaceable() bool {
 	return c.directWrite.Load()
 }
 
+func (c *VisionConn) readConn() net.Conn {
+	c.connAccess.Lock()
+	defer c.connAccess.Unlock()
+	return c.directConn
+}
+
 func (c *VisionConn) UpstreamReader() any {
-	if c.directRead {
-		return c.directConn
+	if c.directRead.Load() {
+		return c.readConn()
 	}
 	return nil
 }
