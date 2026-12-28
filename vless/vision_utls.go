@@ -4,8 +4,6 @@ package vless
 
 import (
 	"net"
-	"reflect"
-	"unsafe"
 
 	N "github.com/sagernet/sing/common/network"
 
@@ -13,15 +11,13 @@ import (
 )
 
 func init() {
-	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr) {
-		uConn, loaded := N.CastReader[*utls.UConn](conn)
-		if loaded {
-			return true, uConn.NetConn(), reflect.TypeOf(uConn.Conn).Elem(), uintptr(unsafe.Pointer(uConn.Conn))
+	tlsRegistry = append(tlsRegistry, func(conn net.Conn) netConnProvider {
+		if uConn, ok := N.CastReader[*utls.UConn](conn); ok {
+			return uConn.Conn
 		}
-		tlsConn, loaded := N.CastReader[*utls.Conn](conn)
-		if loaded {
-			return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), uintptr(unsafe.Pointer(tlsConn))
+		if tlsConn, ok := N.CastReader[*utls.Conn](conn); ok {
+			return tlsConn
 		}
-		return
+		return nil
 	})
 }

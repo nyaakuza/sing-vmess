@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -20,15 +19,14 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-var tlsRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr)
+var tlsRegistry []func(net.Conn) netConnProvider
 
 func init() {
-	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr) {
-		tlsConn, loaded := N.CastReader[*tls.Conn](conn)
-		if !loaded {
-			return
+	tlsRegistry = append(tlsRegistry, func(conn net.Conn) netConnProvider {
+		if tlsConn, ok := N.CastReader[*tls.Conn](conn); ok {
+			return tlsConn
 		}
-		return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), uintptr(unsafe.Pointer(tlsConn))
+		return nil
 	})
 }
 
@@ -119,115 +117,63 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 
 func extractVisionConnInfo(conn net.Conn, baseConn net.Conn) (*visionConnInfo, error) {
 	if isEncryptionConn(baseConn) {
-		return extractEncryptionInfo(conn, baseConn)
+		return extractEncryptionInfo(nil, baseConn)
 	}
 
-	encConn := findEncryptionInStack(conn)
-	if encConn != nil {
-		return extractTLSWithEncryptionInfo(baseConn, encConn)
+	layer := registeredTLS(baseConn)
+	if layer == nil {
+		return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(baseConn))
 	}
-
-	return extractTLSInfo(baseConn)
+	raw := layer.NetConn()
+	if raw == nil {
+		return nil, E.New("vision: missing TLS transport")
+	}
+	info := &visionConnInfo{netConn: raw, rawConn: raw}
+	if encConn := findEncryptionInStack(conn); encConn != nil {
+		if !isXorConn(encConn) {
+			return extractEncryptionInfo(raw, encConn)
+		}
+		info.rawConn = encConn
+	}
+	if err := extractInputFields(layer, info); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
-func extractEncryptionInfo(conn net.Conn, encConn net.Conn) (*visionConnInfo, error) {
-	info := &visionConnInfo{}
-
+func extractEncryptionInfo(transport net.Conn, encConn net.Conn) (*visionConnInfo, error) {
+	info := &visionConnInfo{netConn: transport}
 	if upstream, ok := encConn.(common.WithUpstream); ok {
 		if upstreamConn, ok := upstream.Upstream().(net.Conn); ok {
-			info.netConn = upstreamConn
+			if transport == nil {
+				info.netConn = upstreamConn
+			}
 			info.rawConn = upstreamConn
 		}
 	}
-
+	if info.rawConn == nil {
+		return nil, E.New("vision: missing upstream connection")
+	}
 	if err := extractInputFields(encConn, info); err != nil {
 		return nil, err
 	}
-
 	return info, nil
 }
 
-func extractTLSWithEncryptionInfo(tlsConn net.Conn, encConn net.Conn) (*visionConnInfo, error) {
-	info := &visionConnInfo{}
-
-	for _, tlsCreator := range tlsRegistry {
-		loaded, netConn, _, _ := tlsCreator(tlsConn)
-		if loaded {
-			info.netConn = netConn
-			break
-		}
+func extractInputFields(conn any, info *visionConnInfo) error {
+	value := reflect.Indirect(reflect.ValueOf(conn))
+	if value.Kind() != reflect.Struct {
+		return E.New("vision: invalid connection layer")
 	}
-	if info.netConn == nil {
-		return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(tlsConn))
+	input, raw := value.FieldByName("input"), value.FieldByName("rawInput")
+	if !input.CanAddr() || input.Type() != reflect.TypeOf(bytes.Reader{}) ||
+		!raw.CanAddr() || raw.Type() != reflect.TypeOf(bytes.Buffer{}) {
+		return E.New("vision: incompatible input buffers")
 	}
-
-	if isXorConn(encConn) {
-		info.rawConn = encConn
-		if err := extractInputFieldsFromTLS(tlsConn, info); err != nil {
-			return nil, err
-		}
-	} else {
-		if upstream, ok := encConn.(common.WithUpstream); ok {
-			if upstreamConn, ok := upstream.Upstream().(net.Conn); ok {
-				info.rawConn = upstreamConn
-			}
-		}
-		if err := extractInputFields(encConn, info); err != nil {
-			return nil, err
-		}
-	}
-
-	return info, nil
-}
-
-func extractTLSInfo(tlsConn net.Conn) (*visionConnInfo, error) {
-	info := &visionConnInfo{}
-
-	for _, tlsCreator := range tlsRegistry {
-		loaded, netConn, reflectType, reflectPointer := tlsCreator(tlsConn)
-		if loaded {
-			info.netConn = netConn
-			info.rawConn = netConn
-
-			inputField, _ := reflectType.FieldByName("input")
-			rawInputField, _ := reflectType.FieldByName("rawInput")
-			info.input = (*bytes.Reader)(unsafe.Pointer(reflectPointer + inputField.Offset))
-			info.rawInput = (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInputField.Offset))
-			return info, nil
-		}
-	}
-
-	return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(tlsConn))
-}
-
-func extractInputFields(encConn net.Conn, info *visionConnInfo) error {
-	reflectType := reflect.TypeOf(encConn).Elem()
-	reflectPointer := uintptr(unsafe.Pointer(reflect.ValueOf(encConn).Pointer()))
-
-	inputField, inputOk := reflectType.FieldByName("input")
-	rawInputField, rawInputOk := reflectType.FieldByName("rawInput")
-
-	if !inputOk || !rawInputOk {
-		return E.New("vision: encryption layer missing input/rawInput fields")
-	}
-
-	info.input = (*bytes.Reader)(unsafe.Pointer(reflectPointer + inputField.Offset))
-	info.rawInput = (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInputField.Offset))
+	// Take the address of each field directly; a saved uintptr cannot keep its owner alive.
+	info.input = (*bytes.Reader)(input.Addr().UnsafePointer())
+	info.rawInput = (*bytes.Buffer)(raw.Addr().UnsafePointer())
 	return nil
-}
-
-func extractInputFieldsFromTLS(tlsConn net.Conn, info *visionConnInfo) error {
-	for _, tlsCreator := range tlsRegistry {
-		loaded, _, reflectType, reflectPointer := tlsCreator(tlsConn)
-		if loaded {
-			inputField, _ := reflectType.FieldByName("input")
-			rawInputField, _ := reflectType.FieldByName("rawInput")
-			info.input = (*bytes.Reader)(unsafe.Pointer(reflectPointer + inputField.Offset))
-			info.rawInput = (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInputField.Offset))
-			return nil
-		}
-	}
-	return E.New("vision: failed to extract input fields from TLS connection")
 }
 
 func isEncryptionConn(conn net.Conn) bool {
@@ -348,7 +294,7 @@ func unwrapConn(conn net.Conn) net.Conn {
 		visited[conn] = struct{}{}
 
 		// Check if this is a TLS connection by testing with TLS registry
-		if isTLSConn(conn) {
+		if registeredTLS(conn) != nil {
 			break
 		}
 
@@ -402,15 +348,13 @@ func unwrapConn(conn net.Conn) net.Conn {
 	return conn
 }
 
-// isTLSConn checks if a connection can be recognized by the TLS registry
-func isTLSConn(conn net.Conn) bool {
-	for _, tlsCreator := range tlsRegistry {
-		loaded, _, _, _ := tlsCreator(conn)
-		if loaded {
-			return true
+func registeredTLS(conn net.Conn) netConnProvider {
+	for _, lookup := range tlsRegistry {
+		if layer := lookup(conn); layer != nil {
+			return layer
 		}
 	}
-	return false
+	return nil
 }
 
 func (c *VisionConn) Read(p []byte) (n int, err error) {
